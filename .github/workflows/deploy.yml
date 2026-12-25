@@ -1,0 +1,137 @@
+name: Deploy Apps Script
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      project:
+        description: Which Apps Script project to deploy
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - sp-core
+          - sp-ops
+          - sp-ashram-support
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clasp-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect projects to deploy
+        id: detect
+        shell: bash
+        run: |
+          PROJECTS=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "${{ inputs.project }}" = "all" ]; then
+              PROJECTS="sp-core sp-ops sp-ashram-support"
+            else
+              PROJECTS="${{ inputs.project }}"
+            fi
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              CHANGED=$(git diff-tree --no-commit-id --name-only -r "${{ github.sha }}")
+            else
+              CHANGED=$(git diff --name-only "$BEFORE" "${{ github.sha }}")
+            fi
+
+            for p in sp-core sp-ops sp-ashram-support; do
+              if echo "$CHANGED" | grep -q "^${p}/"; then
+                if find "$p/src" -type f \( -name '*.gs' -o -name '*.js' -o -name '*.html' \) | grep -q .; then
+                  PROJECTS="$PROJECTS $p"
+                else
+                  echo "::notice::Skipping $p: no .gs, .js, or .html files in $p/src yet."
+                fi
+              fi
+            done
+          fi
+
+          PROJECTS=$(echo "$PROJECTS" | xargs)
+          echo "projects=$PROJECTS" >> "$GITHUB_OUTPUT"
+          echo "Projects queued for deployment check: ${PROJECTS:-<none>}"
+
+      - name: No project changes detected
+        if: steps.detect.outputs.projects == ''
+        run: echo "No changes under sp-core/, sp-ops/, or sp-ashram-support/. Nothing to deploy."
+
+      - name: Set up Node.js
+        if: steps.detect.outputs.projects != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install @google/clasp
+        if: steps.detect.outputs.projects != ''
+        run: npm install -g @google/clasp
+
+      - name: Write clasp credentials
+        if: steps.detect.outputs.projects != ''
+        env:
+          CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+        run: |
+          if [ -z "$CLASPRC_JSON" ]; then
+            echo "::error::Secret CLASPRC_JSON is not set. Add ~/.clasprc.json to Repository Secrets -> CLASPRC_JSON."
+            exit 1
+          fi
+          printf '%s' "$CLASPRC_JSON" > "$HOME/.clasprc.json"
+          chmod 600 "$HOME/.clasprc.json"
+
+      - name: Push changed projects to Google Apps Script
+        if: steps.detect.outputs.projects != ''
+        env:
+          PROJECTS: ${{ steps.detect.outputs.projects }}
+          SP_CORE_SCRIPT_ID: ${{ secrets.SP_CORE_SCRIPT_ID }}
+          SP_OPS_SCRIPT_ID: ${{ secrets.SP_OPS_SCRIPT_ID }}
+          SP_ASHRAM_SUPPORT_SCRIPT_ID: ${{ secrets.SP_ASHRAM_SUPPORT_SCRIPT_ID }}
+        run: |
+          set -e
+          for p in $PROJECTS; do
+            echo "=== Checking $p ==="
+
+            case "$p" in
+              sp-core) SECRET_ID="$SP_CORE_SCRIPT_ID" ;;
+              sp-ops) SECRET_ID="$SP_OPS_SCRIPT_ID" ;;
+              sp-ashram-support) SECRET_ID="$SP_ASHRAM_SUPPORT_SCRIPT_ID" ;;
+              *) echo "::error::Unknown project $p"; exit 1 ;;
+            esac
+
+            # Skip if src/ has no Apps Script source files yet so we never wipe a live script
+            if ! find "$p/src" -type f \( -name '*.gs' -o -name '*.js' -o -name '*.html' \) | grep -q .; then
+              echo "::notice::Skipping $p: no .gs, .js, or .html files found in $p/src yet."
+              continue
+            fi
+
+            # Resolve scriptId from secret first, falling back to committed .clasp.json
+            SCRIPT_ID="$SECRET_ID"
+            if [ -z "$SCRIPT_ID" ] && [ -f "$p/.clasp.json" ]; then
+              SCRIPT_ID=$(node -e "const c=require('./$p/.clasp.json'); process.stdout.write(c.scriptId || '')")
+            fi
+
+            if [ -z "$SCRIPT_ID" ]; then
+              echo "::notice::Skipping $p: no scriptId configured (set repository secret or $p/.clasp.json)."
+              continue
+            fi
+
+            node -e "const fs=require('fs'); const p='$p/.clasp.json'; const c=fs.existsSync(p)?JSON.parse(fs.readFileSync(p,'utf8')):{}; c.scriptId=process.argv[1]; c.rootDir=c.rootDir||'src'; fs.writeFileSync(p, JSON.stringify(c,null,2));" "$SCRIPT_ID"
+
+            echo "Pushing $p to Apps Script..."
+            (cd "$p" && clasp push --force)
+          done

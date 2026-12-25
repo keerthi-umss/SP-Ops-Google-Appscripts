@@ -1,0 +1,5 @@
+node_modules/
+.git/**
+.clasprc.json
+*.md
+.DS_Store
